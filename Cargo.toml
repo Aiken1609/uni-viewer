@@ -8,3 +8,7 @@ edition = "2024"
 # launcher builds against its own copy of the same build). Any other registry dependency must be
 # pinned with `horizon-launcher native-lock .` before building.
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+# The SDK build this mod is made for: `cargo horizon-mod update` moves it.
+[package.metadata.horizon]
+sdk = "0ee5716f88bfaa425dfff7755b64244b5e99f17d"

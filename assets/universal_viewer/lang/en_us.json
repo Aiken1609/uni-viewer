@@ -7,7 +7,16 @@
   "universal_viewer.setting.tooltip_map_size.64": "64 px",
   "universal_viewer.setting.tooltip_map_size.96": "96 px",
   "universal_viewer.setting.tooltip_map_size.128": "128 px",
-  "universal_viewer.setting.tooltip_map_size.tooltip": "Size of the map picture in a map's tooltip. The frame scales with it.",
+  "universal_viewer.setting.tooltip_map_size.off": "Off",
+  "universal_viewer.setting.tooltip_map_size.tooltip": "Size of the map picture in a map's tooltip. The frame scales with it. Off shows no picture, for use with another map preview mod.",
+  "universal_viewer.setting.slot_maps": "Map pictures on slots",
+  "universal_viewer.setting.slot_maps.on": "On",
+  "universal_viewer.setting.slot_maps.off": "Off",
+  "universal_viewer.setting.slot_maps.tooltip": "Draw a map's picture over its icon in inventories, containers, contents panels and the hotbar. Off reads no map for a slot at all: only a hovered map's tooltip shows its picture. Leaves slot icons to another map preview mod.",
+  "universal_viewer.setting.ender_memory": "Ender chest memory",
+  "universal_viewer.setting.ender_memory.on": "On",
+  "universal_viewer.setting.ender_memory.off": "Off",
+  "universal_viewer.setting.ender_memory.tooltip": "Remember the ender chest as last opened, to show its contents on an ender chest item and include them in the search. Off reads and keeps nothing from an opened ender chest.",
   "universal_viewer.setting.slot_marks": "Shulker and bundle slot marks",
   "universal_viewer.setting.slot_marks.both": "Fill bar and top item",
   "universal_viewer.setting.slot_marks.bar": "Fill bar only",
@@ -18,7 +27,7 @@
   "universal_viewer.key.show_list": "Show contents (list)",
   "universal_viewer.key.lock_preview": "Lock contents preview",
   "universal_viewer.setting.search_box": "Search field",
-  "universal_viewer.setting.search_box.shown": "Shown",
-  "universal_viewer.setting.search_box.hidden": "Hidden",
-  "universal_viewer.setting.search_box.tooltip": "A field above container screens that finds items by name, also inside shulker boxes, bundles and the remembered ender chest: matches are outlined and the rest dimmed."
+  "universal_viewer.setting.search_box.on": "On",
+  "universal_viewer.setting.search_box.off": "Off",
+  "universal_viewer.setting.search_box.tooltip": "A field above container screens that finds items by name, also inside shulker boxes, bundles and the remembered ender chest: matches are outlined and the rest dimmed. Off shows no field and searches nothing."
 }

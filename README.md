@@ -5,7 +5,7 @@
 <h1 align="center">Universal Viewer</h1>
 
 <p align="center">
-  Lihat isi map, shulker box, dan bundle tanpa membukanya, untuk Horizon (Minecraft Java 26.3 versi Rust).<br>
+  Lihat isi map, shulker box, dan bundle tanpa membukanya, untuk Horizon (Minecraft Java 26.4.1 versi Rust).<br>
   Sepenuhnya di sisi client, jadi jalan di server mana pun, termasuk server vanilla.
 </p>
 
@@ -29,10 +29,11 @@
 ## Fitur
 
 - **Gambar map di slot**: map yang sudah termuat menampilkan gambarnya sendiri sebagai ikon, penuh tanpa bingkai,
-  di inventory, chest, ender chest, dan hotbar.
+  di inventory, chest, ender chest, dan hotbar. Bisa dimatikan (**Map pictures on slots: Off**); saat mati, map di
+  slot sama sekali tidak diproses dan gambar map hanya dibaca saat map di-hover.
 - **Tooltip map**: hover map untuk melihatnya lebih besar di tooltip vanilla, di dalam bingkai map asli game, lengkap
   dengan **ID**, **skala** (1:1 sampai 1:16), dan status **Locked/Unlocked**. Ukuran gambarnya bisa dipilih 64, 96,
-  atau 128 px (bawaan) di Options > Mods > Universal Viewer.
+  atau 128 px (bawaan), atau **Off** untuk tanpa gambar, di Options > Mods > Universal Viewer.
 - **Isi shulker box dan bundle**: tahan **Shift** sambil hover untuk melihat seluruh isinya dalam grid bergaya
   inventory vanilla, berwarna sesuai warna shulker atau bundle-nya (16 warna dye plus versi polos).
 - **Daftar isi (Alt)**: tahan **Alt** sambil hover shulker box atau bundle untuk melihat isinya sebagai daftar:
@@ -43,11 +44,12 @@
   saja, ikon saja, atau mati) di Options > Mods > Universal Viewer.
 - **Ingatan ender chest**: setiap kali ender chest dibuka, isinya diingat. Setelah itu, hover item ender chest sambil
   tahan **Shift** (grid) atau **Alt** (daftar) untuk melihat isinya terakhir kali dibuka, per server atau per world.
-  Ingatan hanya disimpan selama game berjalan, tidak ditulis ke disk.
+  Ingatan hanya disimpan selama game berjalan, tidak ditulis ke disk. Bisa dimatikan (**Ender chest memory: Off**):
+  isi ender chest tidak dibaca dan tidak disimpan sama sekali.
 - **Kotak cari**: di atas layar inventory dan container ada kotak **Search items...**. Ketik nama item, maka slot yang
   berisi item itu, termasuk shulker box, bundle, dan ender chest yang isinya mengandung item tersebut, diberi garis
-  kuning dan slot lainnya digelapkan. Esc melepas kotaknya, menutup layar mengosongkannya. Bisa disembunyikan di
-  Options > Mods > Universal Viewer.
+  kuning dan slot lainnya digelapkan. Esc melepas kotaknya, menutup layar mengosongkannya. Bisa dimatikan
+  (**Search field: Off**) di Options > Mods > Universal Viewer; saat mati, tidak ada pencarian sama sekali.
 - **Kunci tampilan isi (Ctrl)**: saat isi shulker atau bundle tampil, tahan **Ctrl** untuk mengunci panelnya di
   tempat. Mouse bisa digerakkan ke atas panel untuk membaca setiap item: nama, enchantment, lore, dan gambar map.
   Lepas Ctrl untuk membuka kunci. Di Options > Mods > Universal Viewer, kunci bisa diganti menjadi mode tekan
@@ -57,30 +59,21 @@
 
 ## Persyaratan
 
-- Horizon launcher **0.2.73** atau lebih baru
-- Instance di Nightly **f1bb66f** (22 November 2026). Mod ini memakai mixin untuk membaca data map, dan mixin terikat
-  ke build game yang dituju, jadi Nightly lain butuh mod yang sudah dipindah ke build itu.
-- Mod native dikompilasi di komputer kamu dan berjalan dengan hak akses yang sama seperti game, tanpa sandbox.
-  Baca source-nya dulu kalau perlu.
+- Horizon Nightly **0ee5716** (28 Desember 2026) atau yang lebih baru dengan API mod yang sama. Sejak 1.0.0 mod ini
+  adalah mod **WebAssembly** (wasm): tanpa mixin, berjalan di sandbox Horizon, dan tidak lagi terikat ke satu build
+  Nightly. Horizon memeriksa kecocokannya saat memuat; kalau suatu saat Nightly baru mengubah API-nya, layar Mods
+  akan menulis alasannya dan mod perlu dibuild ulang.
+- Versi 0.2.x dan sebelumnya adalah mod native yang terikat ke Nightly f1bb66f.
 
 ## Pasang
 
-Universal Viewer sudah terdaftar di registry Horizon: cari **Universal Viewer** di daftar mod launcher atau di
-[playhorizon.dev/mods](https://playhorizon.dev/mods), pasang, lalu klik **Build**.
+Universal Viewer terdaftar di registry Horizon: cari **Universal Viewer** di daftar mod launcher atau di
+[playhorizon.dev/mods](https://playhorizon.dev/mods), lalu pasang.
 
-Atau langsung dari GitHub:
-
-1. Di launcher, buka **Mods**, lalu bagian *Add a native mod from GitHub*.
-2. Tempel `https://github.com/Aiken1609/uni-viewer` dan klik **Add from GitHub**.
-3. Pilih instance di Nightly yang sesuai, klik **Build**, dan setujui peringatan trust. Build pertama bisa lama
-   karena launcher mengunduh toolchain Rust, SDK, dan source engine untuk mixin.
-4. Tunggu sampai **Installing the build** selesai, lalu mainkan instance itu dengan versi `native-...` hasil build.
-
-Alternatif lewat terminal:
-
-```
-horizon-launcher native-build . --instance "NamaInstance" --trust-native-code
-```
+Atau manual: unduh `universal_viewer-<versi>.hmod` dari halaman
+[Releases](https://github.com/Aiken1609/uni-viewer/releases), taruh di folder `horizon-mods/` instance kamu (bukan
+`horizon-native-mods/`), lalu nyalakan dengan baris `mod.universal_viewer:true` di `horizon-mods.txt`. Kalau masih
+ada versi native 0.2.x di `horizon-native-mods/`, keluarkan dulu karena id-nya sama.
 
 ## Cara pakai
 
@@ -96,8 +89,10 @@ horizon-launcher native-build . --instance "NamaInstance" --trust-native-code
 
 Tanpa `Shift`, shulker box dan bundle menampilkan petunjuk merah "Hold Shift to view contents". Klik di atas panel
 yang terkunci tidak mengambil item di slot di bawahnya. Pengaturannya ada di Options > Mods > Universal Viewer:
-**Lock key** (tahan atau tekan), **Tooltip map size** (64, 96, atau 128 px), dan **Shulker and bundle slot marks**
-(bar isi dan item terbanyak, bar saja, item saja, atau mati), dan **Search field** (tampil atau sembunyi).
+**Lock key** (tahan atau tekan), **Tooltip map size** (64, 96, 128 px, atau Off), dan **Shulker and bundle slot marks**
+(bar isi dan item terbanyak, bar saja, item saja, atau mati), **Map pictures on slots**, **Ender chest memory**, dan
+**Search field** (masing-masing On atau Off). Setting yang Off benar-benar berhenti bekerja, bukan hanya
+disembunyikan.
 
 Ketiga tombolnya bisa diganti di Options > Controls, di bawah nama mod ini: **Show contents (grid)** (bawaan Shift),
 **Show contents (list)** (bawaan Alt), dan **Lock contents preview** (bawaan Ctrl). Untuk Shift, Ctrl, dan Alt, sisi
@@ -109,7 +104,11 @@ kiri maupun kanan sama-sama berlaku. Hint di tooltip ikut menampilkan tombol yan
   atau di item frame dekat kamu. Ini juga berlaku untuk map di dalam shulker: map yang belum pernah kamu pegang
   belum punya gambar di client, dan tooltip-nya menulis "Picture not loaded". Map yang belum pernah dikirim tetap memakai ikon dan tooltip vanilla sampai datanya
   diterima. Di singleplayer, dan di server yang juga memasang mod ini, map di chest langsung tampil.
-- Maksimal 64 gambar map disimpan sekaligus. Map yang paling lama tidak terlihat diganti saat ada map baru.
+- Maksimal 256 gambar map disimpan sekaligus, masing-masing sebagai texture sendiri. Map yang paling lama tidak
+  terlihat dibuang saat ada map baru, dan semuanya dibuang saat keluar dari server atau world.
+- Isi menu dibaca bertahap (beberapa slot per tick) dan hanya saat server mengubah isinya, supaya ender chest penuh
+  shulker berisi bundle tidak membuat game tersendat. Hasil pencarian di ender chest besar bisa muncul bertahap dalam
+  kurang dari sedetik.
 - Posisi map di slot dibaca beberapa kali per detik, bukan setiap frame, supaya ringan walau ada banyak shulker
   penuh di layar. Setelah map dipindah, gambarnya bisa terlambat sepersekian detik mengikuti slot barunya.
 - Di layar **Creative**, game tidak memberi posisi slot ke mod, jadi mod menghitungnya sendiri dari tata letak
@@ -124,23 +123,25 @@ kiri maupun kanan sama-sama berlaku. Hint di tooltip ikut menampilkan tombol yan
 ## Untuk pengembang
 
 ```
-horizon-mod.toml           manifest, pin build Horizon, dan baris mixin
-Cargo.toml                 depends on horizon-mod-api
+horizon-mod.toml           manifest (mod wasm, api = "0.2", side = "client")
+Cargo.toml                 horizon-mod-api dan pin SDK ([package.metadata.horizon] sdk)
 src/lib.rs                 hook ke game, cache map, dan semua tampilan
-src/mixins/vanilla_map.rs  mixin yang menyalin paket map vanilla di client
 assets/universal_viewer/lang/  teks pengaturan (en_us, id_id)
 icon.png                   ikon mod (PNG persegi, maks 512 x 512)
 ```
 
-Data map dibaca lewat mixin di `remote_map_item_data`, karena API mod belum bisa membaca pixel map di client.
-Sebagai cadangan, mod juga punya payload opsional untuk meminta gambar map ke server yang memasang mod ini.
-Server hanya menjawab untuk map yang bisa dilihat pemain itu (di inventory-nya atau di menu yang sedang dia buka,
-termasuk di dalam shulker atau bundle di sana), paling banyak 10 jawaban per detik per pemain.
+Build: `cargo horizon-mod build --wasm` (hasilnya `target/horizon-mod/universal_viewer.hmod`). Cek kecocokan dengan
+Nightly lain: `cargo horizon-mod fits target/horizon-mod/universal_viewer.hmod --build <commit>`.
+
+Gambar map dibaca dari salinan game sendiri (`map_data`) dan hanya disalin ulang saat `map_revision` berubah. Setiap
+gambar map adalah dynamic texture sendiri (`universal_viewer:map/<id>`). Untuk map yang belum pernah dikirim server
+ke client (misalnya di dalam chest), mod punya payload opsional untuk meminta gambar map ke server yang juga memasang
+mod ini. Server hanya menjawab untuk map yang bisa dilihat pemain itu (di inventory-nya atau di menu yang sedang dia
+buka, termasuk di dalam shulker atau bundle di sana), paling banyak 10 jawaban per detik per pemain. Client hanya
+menerima jawaban untuk map yang dia minta dan masih ditunggu: maksimal 16 permintaan sekaligus, masing-masing
+kedaluwarsa setelah 100 tick.
 Manifest-nya memakai `side = "client"`: server Horizon yang tidak memasang mod ini tetap menerima pemain yang
-memakainya, karena hanya mod `side = "both"` yang dicocokkan saat join. Bagian server di atas tetap jalan di
-singleplayer dan di server yang ikut memasang mod ini.
-Untuk pindah build, ganti `horizon = "..."` di `horizon-mod.toml` dengan commit Nightly tujuan (atau
-`cargo horizon-mod update`), lalu pastikan target mixin masih ada di build itu.
+memakainya.
 
 ## Lisensi
 

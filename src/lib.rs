@@ -7,9 +7,11 @@
 //!   Ctrl locks that grid in place, so the mouse can move over it to read each item.
 //!
 //! Containers and bundles are read straight from the stack's own components, so the client
-//! needs nothing from the server. A map's pixels live only on the server (the client mod API has
-//! no read of them), so the mod asks the server for them over a small optional payload and caches
-//! the answer. On a server without this mod the map panel says so instead of drawing.
+//! needs nothing from the server. A map's pixels come from the game's own copy (`map_data`, for
+//! every map the server has sent: one carried, held or framed nearby); for a map the client was
+//! never sent (one inside a chest or a shulker box), the mod asks the server over a small
+//! optional payload, answered when the server runs this mod too. Each map picture is a dynamic
+//! texture of its own (`universal_viewer:map/<id>`).
 
 use mod_api::text::{TextContent, TextStyle};
 use mod_api::{
@@ -30,8 +32,6 @@ use std::sync::{Mutex, OnceLock};
 // Tunables
 // ---------------------------------------------------------------------------------------------
 
-/// The shared mod-image slot of the HUD atlas (see `ClientHost::mod_image`).
-const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
 /// A map is always 128 x 128 map pixels.
 const MAP_SIZE: usize = 128;
 /// GUI pixels one map pixel is drawn as.
@@ -49,12 +49,15 @@ const ICON_REFRESH_TICKS: u64 = 400;
 const ASKS_PER_TICK: usize = 1;
 /// The most map requests a server answers per player per second.
 const REPLIES_PER_SECOND: u32 = 10;
-/// Ticks between two uploads of the map atlas.
-const UPLOAD_EVERY: u64 = 4;
-/// The mod-image slot is 1024 x 1024 pixels: an 8 x 8 grid of 128 px maps.
-const ATLAS: usize = 1024;
-const CELLS_PER_ROW: usize = ATLAS / MAP_SIZE;
-const CELLS: usize = CELLS_PER_ROW * CELLS_PER_ROW;
+/// At most this many map pictures are kept as textures (64 KiB each); the least recently drawn
+/// one is freed for a new one.
+const MAX_CACHED: usize = 256;
+/// Map pictures copied from the game per tick, and textures uploaded per tick (64 KiB each): a
+/// screen full of new maps fills in over a few ticks instead of stalling one frame.
+const MAP_READS_PER_TICK: usize = 8;
+const UPLOADS_PER_TICK: usize = 8;
+/// Server ticks a player's reply budget lasts (one second).
+const BUDGET_TICKS: u64 = 20;
 
 const TEXT_WHITE: u32 = 0xFFFF_FFFF;
 
@@ -83,10 +86,9 @@ struct MapData {
 /// What a map's tooltip says under its picture: its zoom and whether it is locked, per id.
 static INFO: Mutex<Option<HashMap<i32, (u8, bool)>>> = Mutex::new(None);
 
-/// Records map `id`'s zoom and lock, from a vanilla map packet (the `vanilla_map` mixin) or this
-/// mod's server.
-pub fn vanilla_map_info(id: i32, scale: i8, locked: bool) {
-    let scale = scale.clamp(0, 4) as u8;
+/// Records map `id`'s zoom and lock, from the game's own copy or this mod's server.
+fn record_map_info(id: i32, scale: u8, locked: bool) {
+    let scale = scale.min(4);
     INFO.lock()
         .unwrap_or_else(|p| p.into_inner())
         .get_or_insert_with(HashMap::new)
@@ -117,18 +119,14 @@ static REPLY: Mutex<Option<ToClient<MapData>>> = Mutex::new(None);
 // Client state
 // ---------------------------------------------------------------------------------------------
 
-/// A map whose picture is in the atlas.
+/// A map whose picture is kept as a texture of its own.
 struct CachedMap {
-    /// Its cell of the atlas grid.
-    cell: usize,
-    /// The atlas generation that wrote it; it shows once an upload at least that new happened.
-    written: u64,
-    /// When it was last drawn (slot or tooltip), to pick a cell to reuse.
+    /// When it was last drawn (slot or tooltip), to pick one to free.
     seen: u64,
-    /// Whether its cell has been uploaded at least once: a refresh keeps showing the old
-    /// picture until the new one is up, instead of falling back to the vanilla icon.
-    shown: bool,
-    /// A hash of its colour ids, so an unchanged refresh writes and uploads nothing.
+    /// Whether its texture exists: a refresh keeps showing the old picture until the new one is
+    /// up, instead of falling back to the vanilla icon.
+    live: bool,
+    /// A hash of its colour ids, so an unchanged refresh uploads nothing.
     hash: u64,
 }
 
@@ -150,26 +148,20 @@ struct Cache {
     /// Maps still arriving: their colour ids so far and which slices came. Only for
     /// `outstanding` maps, so there are never more than `MAX_OUTSTANDING`.
     partial: HashMap<i32, (Vec<u8>, u8)>,
-    /// The `VANILLA` version of each map last copied into the atlas.
-    vanilla: HashMap<i32, u64>,
-    /// All map pictures, `ATLAS * ATLAS` RGBA pixels; empty until the first map arrives.
-    atlas: Vec<u8>,
-    /// Bumped on every write into `atlas`.
-    generation: u64,
-    /// The generation last uploaded into the mod-image slot.
-    uploaded: u64,
-    last_upload: u64,
+    /// The game's `map_revision` of each map last copied from its own copy.
+    revision: HashMap<i32, u64>,
+    /// New pictures (RGBA) waiting for the next tick to reach their textures.
+    uploads: HashMap<i32, Vec<u8>>,
+    /// Textures to free on the next tick.
+    frees: Vec<i32>,
 }
 
 impl Cache {
-    /// Whether map `id`'s picture is in the uploaded atlas, and its cell.
-    fn ready(&self, id: i32) -> Option<usize> {
-        let map = self.maps.get(&id)?;
-        (map.shown || map.written <= self.uploaded).then_some(map.cell)
+    /// Whether map `id`'s picture is up as a texture.
+    fn ready(&self, id: i32) -> bool {
+        self.maps.get(&id).is_some_and(|map| map.live)
     }
 
-    /// Writes map `id`'s pixels into its cell, taking the least recently seen cell if it is new.
-    /// False when the palette is not known yet (nothing stored; try again later).
     /// Records that map `id` is asked of the server at `tick`; false (nothing asked) when
     /// `MAX_OUTSTANDING` answers are already awaited.
     fn ask(&mut self, id: i32, tick: u64) -> bool {
@@ -198,6 +190,22 @@ impl Cache {
         self.partial.clear();
     }
 
+    /// Forgets every map picture, so another server's or world's map with the same id never
+    /// shows: their textures are freed on the next chance.
+    fn forget_maps(&mut self) {
+        let live: Vec<i32> = self
+            .maps
+            .iter()
+            .filter(|(_, map)| map.live)
+            .map(|(id, _)| *id)
+            .collect();
+        self.frees.extend(live);
+        self.maps.clear();
+        self.requested.clear();
+        self.revision.clear();
+        self.uploads.clear();
+    }
+
     /// Takes one slice of an answer: kept only for a map this client asked for and still awaits.
     /// The whole map's colour ids once its last slice came.
     fn take_slice(&mut self, id: i32, part: usize, slice: &[u8]) -> Option<Vec<u8>> {
@@ -217,100 +225,120 @@ impl Cache {
         self.partial.remove(&id).map(|(colors, _)| colors)
     }
 
+    /// Keeps map `id`'s colour ids as its picture, uploaded on the next tick; frees the least
+    /// recently drawn map when `MAX_CACHED` are kept. False when the palette is not known yet
+    /// (nothing stored; try again later).
     fn store(&mut self, id: i32, colors: &[u8]) -> bool {
+        if colors.len() != MAP_SIZE * MAP_SIZE {
+            return false;
+        }
         let hash = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             colors.hash(&mut h);
             h.finish()
         };
-        let mut shown = false;
-        if let Some(map) = self.maps.get_mut(&id) {
-            if map.hash == hash {
-                return true;
-            }
-            shown = map.shown || map.written <= self.uploaded;
+        if self.maps.get(&id).is_some_and(|map| map.hash == hash) {
+            return true;
         }
         let Some(rgba) = to_rgba(colors) else {
             return false;
         };
-        if self.atlas.is_empty() {
-            self.atlas = vec![0; ATLAS * ATLAS * 4];
-        }
-        let cell = match self.maps.get(&id) {
-            Some(map) => map.cell,
-            None => {
-                let used: HashSet<usize> = self.maps.values().map(|m| m.cell).collect();
-                match (0..CELLS).find(|cell| !used.contains(cell)) {
-                    Some(free) => free,
-                    None => {
-                        let (&old, map) = self
-                            .maps
-                            .iter()
-                            .min_by_key(|(_, m)| m.seen)
-                            .expect("all cells are in use");
-                        let cell = map.cell;
-                        self.maps.remove(&old);
-                        cell
-                    }
+        if !self.maps.contains_key(&id) && self.maps.len() >= MAX_CACHED {
+            let oldest = self
+                .maps
+                .iter()
+                .min_by_key(|(_, m)| m.seen)
+                .map(|(id, m)| (*id, m.live));
+            if let Some((old, live)) = oldest {
+                self.maps.remove(&old);
+                self.revision.remove(&old);
+                self.uploads.remove(&old);
+                if live {
+                    self.frees.push(old);
                 }
             }
-        };
-        let (cx, cy) = (cell % CELLS_PER_ROW, cell / CELLS_PER_ROW);
-        let row = MAP_SIZE * 4;
-        for y in 0..MAP_SIZE {
-            let at = ((cy * MAP_SIZE + y) * ATLAS + cx * MAP_SIZE) * 4;
-            self.atlas[at..at + row].copy_from_slice(&rgba[y * row..(y + 1) * row]);
         }
-        self.generation += 1;
         let seen = self.tick;
-        self.maps.insert(
-            id,
-            CachedMap {
-                cell,
-                written: self.generation,
-                seen,
-                shown,
-                hash,
-            },
-        );
+        let map = self.maps.entry(id).or_insert(CachedMap {
+            seen,
+            live: false,
+            hash,
+        });
+        map.hash = hash;
+        self.frees.retain(|free| *free != id);
+        self.uploads.insert(id, rgba);
         true
     }
 }
 
-/// The source rectangle of atlas cell `cell`.
-fn cell_rect(cell: usize) -> [f32; 4] {
-    let size = MAP_SIZE as f32;
-    let (cx, cy) = (cell % CELLS_PER_ROW, cell / CELLS_PER_ROW);
-    [cx as f32 * size, cy as f32 * size, size, size]
+/// The texture id of map `id`'s picture.
+fn texture_name(id: i32) -> String {
+    format!("{MOD_ID}:map/{id}")
+}
+
+/// Map pictures sample crisp pixels and never wrap round their edge.
+fn map_sampler() -> mod_api::DynamicTextureSampler {
+    mod_api::DynamicTextureSampler::new(
+        mod_api::DynamicTextureFilter::Nearest,
+        mod_api::DynamicTextureAddress::ClampToEdge,
+    )
+}
+
+/// Frees the textures and uploads the pictures the cache queued. Needs a world.
+fn flush_textures(host: &mut dyn ClientHost) {
+    let (frees, uploads) = with_cache(|cache| {
+        // The maps drawn most recently first; the rest wait for the next ticks.
+        let mut ids: Vec<i32> = cache.uploads.keys().copied().collect();
+        ids.sort_by_key(|id| std::cmp::Reverse(cache.maps.get(id).map_or(0, |m| m.seen)));
+        ids.truncate(UPLOADS_PER_TICK);
+        let uploads: Vec<(i32, Vec<u8>)> = ids
+            .into_iter()
+            .filter_map(|id| cache.uploads.remove(&id).map(|rgba| (id, rgba)))
+            .collect();
+        (std::mem::take(&mut cache.frees), uploads)
+    });
+    for id in frees {
+        if let Ok(name) = Identifier::parse(&texture_name(id)) {
+            let _ = host.free_dynamic_texture(&name);
+        }
+    }
+    let size = MAP_SIZE as u32;
+    for (id, rgba) in uploads {
+        let Ok(name) = Identifier::parse(&texture_name(id)) else {
+            continue;
+        };
+        let was_live = with_cache(|cache| cache.ready(id));
+        let done = if was_live {
+            host.update_dynamic_texture(&name, size, size, &rgba).is_ok()
+        } else {
+            match host.create_dynamic_texture_with(&name, size, size, &rgba, map_sampler()) {
+                Ok(()) => true,
+                // Still there from before (a world left without freeing): take it over.
+                Err(mod_api::DynamicTextureError::NameTaken) => {
+                    host.update_dynamic_texture(&name, size, size, &rgba).is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+        with_cache(|cache| {
+            if let Some(map) = cache.maps.get_mut(&id) {
+                if done {
+                    map.live = true;
+                } else if !map.live {
+                    // Not up: forget it, so it is read or asked for again later.
+                    cache.maps.remove(&id);
+                    cache.revision.remove(&id);
+                }
+            } else if done {
+                // Freed while waiting: free it again next tick.
+                cache.frees.push(id);
+            }
+        });
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-
-/// Map pictures the server sent the game itself (vanilla's map packet, read by the
-/// `vanilla_map` mixin): id to colour ids, with a counter bumped on each change. Works on any
-/// server, the mod or not on it, for every map the client has been sent: one carried, held or
-/// in a nearby item frame.
-static VANILLA_MAPS: Mutex<Option<(u64, HashMap<i32, (u64, Vec<u8>)>)>> = Mutex::new(None);
-
-/// Called by the `vanilla_map` mixin with a map's whole picture after a vanilla map packet.
-pub fn vanilla_map_colors(id: i32, colors: Vec<u8>) {
-    if colors.len() != MAP_SIZE * MAP_SIZE {
-        return;
-    }
-    let mut guard = VANILLA_MAPS.lock().unwrap_or_else(|p| p.into_inner());
-    let (counter, maps) = guard.get_or_insert_with(|| (0, HashMap::new()));
-    *counter += 1;
-    maps.insert(id, (*counter, colors));
-}
-
-/// Map `id`'s picture from the game's own copy, when newer than `after`.
-fn vanilla_colors(id: i32, after: u64) -> Option<(u64, Vec<u8>)> {
-    let guard = VANILLA_MAPS.lock().unwrap_or_else(|p| p.into_inner());
-    let (_, maps) = guard.as_ref()?;
-    let (version, colors) = maps.get(&id)?;
-    (*version > after).then(|| (*version, colors.clone()))
-}
 
 fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut guard = CACHE
@@ -320,13 +348,19 @@ fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
 }
 
 /// The game's own map colours, RGBA for each of the 256 packed colour ids (`base * 4 + shade`),
-/// handed over by the `vanilla_map` mixin. Read at runtime: the mod ships no Minecraft data.
+/// read once from the game (`map_color_rgba`): the mod ships no Minecraft data.
 static PALETTE: std::sync::OnceLock<Vec<[u8; 4]>> = std::sync::OnceLock::new();
 
-/// Called by the `vanilla_map` mixin with the game's colour for each packed map colour id.
-pub fn vanilla_map_palette(table: &[[u8; 4]]) {
-    if table.len() == 256 {
-        let _ = PALETTE.set(table.to_vec());
+/// Reads the game's map palette the first time a world has it.
+fn ensure_palette(host: &dyn ClientHost) {
+    if PALETTE.get().is_some() {
+        return;
+    }
+    use mod_api::HostBlockStates;
+    let states = (host as &dyn mod_api::Host).block_states();
+    let table: Option<Vec<[u8; 4]>> = (0..=255u8).map(|p| states.map_color_rgba(p)).collect();
+    if let Some(table) = table {
+        let _ = PALETTE.set(table);
     }
 }
 
@@ -345,6 +379,7 @@ fn to_rgba(colors: &[u8]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------
 
 /// What a stack has to show.
+#[derive(Clone)]
 enum View {
     Map(i32),
     Contents(Contents),
@@ -360,6 +395,10 @@ struct Contents {
     items: u64,
     /// The colour of the shulker box or bundle, `0xRRGGBB`, to tint the panel with.
     color: u32,
+    /// What each slot draws, in `slots` order: a stack that holds others (a bundle, or a shulker
+    /// box in the remembered ender chest) drawn as its bare item with its fill bar drawn here,
+    /// so a frame never hands the game thousands of nested stacks to draw.
+    shown: Vec<(ItemStack, Option<f32>)>,
 }
 
 /// This mod's own tint for each dye colour, `0xRRGGBB` (picked by eye for the panels, not
@@ -436,13 +475,51 @@ fn stack_from(host: &dyn ClientHost, tag: &Tag) -> Option<ItemStack> {
 /// `None` when the stack is neither.
 fn view_of(host: &dyn ClientHost, stack: &ItemStack, with_contents: bool) -> Option<View> {
     if with_contents && is_ender_chest(stack) {
+        // Read again only when the remembered chest changed (or another world's is meant).
+        static ENDER_VIEW: Mutex<Option<(u64, Option<String>, Option<View>)>> = Mutex::new(None);
+        let key = (ENDER_GEN.load(Ordering::Relaxed), ender_owner(host));
+        let mut guard = ENDER_VIEW.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((generation, owner, view)) = guard.as_ref()
+            && *generation == key.0
+            && *owner == key.1
+        {
+            return view.clone();
+        }
+        let view = view_of_uncached(host, stack, with_contents);
+        *guard = Some((key.0, key.1, view.clone()));
+        return view;
+    }
+    // The same stack is shown every frame while hovered: read it once.
+    static MEMO: Mutex<Vec<(ItemStack, bool, Option<View>)>> = Mutex::new(Vec::new());
+    const MEMO_LEN: usize = 32;
+    {
+        let mut memo = MEMO.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = memo
+            .iter()
+            .position(|(s, w, _)| *w == with_contents && s == stack)
+        {
+            let entry = memo.remove(at);
+            let view = entry.2.clone();
+            memo.insert(0, entry);
+            return view;
+        }
+    }
+    let view = view_of_uncached(host, stack, with_contents);
+    let mut memo = MEMO.lock().unwrap_or_else(|p| p.into_inner());
+    memo.insert(0, (stack.clone(), with_contents, view.clone()));
+    memo.truncate(MEMO_LEN);
+    view
+}
+
+fn view_of_uncached(host: &dyn ClientHost, stack: &ItemStack, with_contents: bool) -> Option<View> {
+    if with_contents && is_ender_chest(stack) {
         let slots = ender_memory(host)?;
         if slots.is_empty() {
             return None;
         }
         let highest = slots.iter().map(|(slot, _)| *slot).max().unwrap_or(0);
         let rows = (highest / COLUMNS + 1).max(3);
-        return Some(View::Contents(finish(COLUMNS, rows, slots, ENDER_COLOR)));
+        return Some(View::Contents(finish(host, COLUMNS, rows, slots, ENDER_COLOR)));
     }
     let root = components(stack)?;
     if let Some(id) = root.get("minecraft:map_id").and_then(int) {
@@ -475,7 +552,7 @@ fn view_of(host: &dyn ClientHost, stack: &ItemStack, with_contents: bool) -> Opt
             PLAIN_SHULKER,
             PLAIN_OTHER,
         );
-        return Some(View::Contents(finish(COLUMNS, rows, slots, color)));
+        return Some(View::Contents(finish(host, COLUMNS, rows, slots, color)));
     }
     if let Some(Tag::List(entries)) = root.get("minecraft:bundle_contents") {
         let slots: Vec<(usize, ItemStack)> = entries
@@ -489,20 +566,71 @@ fn view_of(host: &dyn ClientHost, stack: &ItemStack, with_contents: bool) -> Opt
         let columns = slots.len().clamp(1, COLUMNS);
         let rows = slots.len().div_ceil(columns);
         let color = color_of(host, stack.item(), "bundle", PLAIN_BUNDLE, PLAIN_BUNDLE);
-        return Some(View::Contents(finish(columns, rows, slots, color)));
+        return Some(View::Contents(finish(host, columns, rows, slots, color)));
     }
     None
 }
 
-fn finish(columns: usize, rows: usize, slots: Vec<(usize, ItemStack)>, color: u32) -> Contents {
+fn finish(
+    host: &dyn ClientHost,
+    columns: usize,
+    rows: usize,
+    slots: Vec<(usize, ItemStack)>,
+    color: u32,
+) -> Contents {
     let items = slots.iter().map(|(_, s)| u64::from(s.count())).sum();
+    let shown = slots.iter().map(|(_, stack)| shown_of(host, stack)).collect();
     Contents {
         columns,
         rows,
         slots,
         items,
         color,
+        shown,
     }
+}
+
+/// How a slot draws `stack`: itself, or for a stack holding others its bare item and, for a
+/// bundle, how full it is (as the game's own bar shows it).
+fn shown_of(host: &dyn ClientHost, stack: &ItemStack) -> (ItemStack, Option<f32>) {
+    let Some(root) = components(stack) else {
+        return (stack.clone(), None);
+    };
+    let bundle = match root.get("minecraft:bundle_contents") {
+        Some(Tag::List(entries)) => Some(entries),
+        _ => None,
+    };
+    let holds = bundle.is_some_and(|e| !e.is_empty())
+        || matches!(root.get("minecraft:container"), Some(Tag::List(e)) if !e.is_empty());
+    if !holds {
+        return (stack.clone(), None);
+    }
+    let Some(bare) = ItemStack::new(stack.item(), stack.count()) else {
+        return (stack.clone(), None);
+    };
+    let fill = bundle.map(|entries| {
+        let mut weight = 0.0f32;
+        for entry in entries.iter() {
+            if let Some(inner) = stack_from(host, entry) {
+                weight += inner.count() as f32 / max_stack(host, inner.item()) as f32;
+            }
+        }
+        weight.clamp(0.0, 1.0)
+    });
+    (bare, fill)
+}
+
+/// An item's stack size, asked of the game once per item.
+fn max_stack(host: &dyn ClientHost, key: ItemKey) -> u32 {
+    static SIZES: Mutex<Option<HashMap<ItemKey, u32>>> = Mutex::new(None);
+    let mut guard = SIZES.lock().unwrap_or_else(|p| p.into_inner());
+    let sizes = guard.get_or_insert_with(HashMap::new);
+    *sizes.entry(key).or_insert_with(|| {
+        (host as &dyn mod_api::Host)
+            .max_stack_size(key)
+            .unwrap_or(64)
+            .max(1)
+    })
 }
 
 /// A text component as plain characters, translating keys through the selected language.
@@ -812,11 +940,14 @@ fn draw_contents_at(
             );
         }
     }
-    for (slot, stack) in &contents.slots {
+    for ((slot, stack), (shown, fill)) in contents.slots.iter().zip(&contents.shown) {
         let sx = gx + (slot % contents.columns) as f32 * SLOT;
         let sy = gy + (slot / contents.columns) as f32 * SLOT;
         let count = (stack.count() > 1).then(|| stack.count().to_string());
-        draw.gui_draw_item_with(stack, [sx + 1.0, sy + 1.0], count.as_deref());
+        draw.gui_draw_item_with(shown, [sx + 1.0, sy + 1.0], count.as_deref());
+        if let Some(fill) = *fill {
+            draw_bundle_bar(draw, [sx + 1.0, sy + 1.0], fill);
+        }
         if let Some(id) = map_id_of(stack) {
             draw_slot_map(draw, [sx + 1.0, sy + 1.0], id, stack.count());
         }
@@ -859,9 +990,60 @@ const FRAME_RIM: u32 = 0xFF8E_7D5B;
 /// Vanilla's frame around a held map: 7 px of `map_background` around the 128 px picture.
 const HELD_FRAME: f32 = 7.0;
 
-/// The tooltip map size setting's key; its options, in order: 64, 96 and 128 px (the default).
+/// The tooltip map size setting's key; its options, in order: 64, 96 and 128 px (the default),
+/// then Off (no picture in a map's tooltip, for another map-preview mod).
 const TOOLTIP_MAP_SIZE: &str = "tooltip_map_size";
 const TOOLTIP_MAP_SIZES: [f32; 3] = [64.0, 96.0, 128.0];
+const TOOLTIP_MAP_OFF: u32 = 3;
+
+/// Whether a map's tooltip shows its picture.
+fn tooltip_maps_on(host: &dyn ClientHost) -> bool {
+    host.setting_choice(TOOLTIP_MAP_SIZE) != Some(TOOLTIP_MAP_OFF)
+}
+
+/// The slot map setting's key: map pictures on slot icons, on (the default) or off. Off, no map
+/// is read for a slot at all (not even found by the menu read): only a hovered map's tooltip
+/// reads its picture.
+const SLOT_MAPS: &str = "slot_maps";
+
+/// The ender chest memory setting's key: on (the default) or off. Off, an opened ender chest is
+/// neither read nor kept, and an ender chest item shows no contents and is not searched.
+const ENDER_MEMORY: &str = "ender_memory";
+
+/// Whether the ender chest memory is on, read from the setting once a tick.
+static ENDER_MEMORY_ON: AtomicBool = AtomicBool::new(true);
+
+fn read_ender_memory(host: &dyn ClientHost) {
+    let on = host.setting_choice(ENDER_MEMORY) != Some(1);
+    if !ENDER_MEMORY_ON.swap(on, Ordering::Relaxed) || on {
+        return;
+    }
+    // Turned off: forget every remembered chest.
+    ENDER.lock().unwrap_or_else(|p| p.into_inner()).take();
+    ENDER_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether any slot feature is on (marks, slot maps or the search), read once a tick: with none,
+/// the per-frame slot drawing is skipped altogether.
+static SLOT_WORK: AtomicBool = AtomicBool::new(true);
+
+fn read_slot_work(host: &dyn ClientHost) {
+    let on = slot_marks(host) != (false, false)
+        || SLOT_MAPS_SHOWN.load(Ordering::Relaxed)
+        || host.setting_choice(SEARCH_BOX).unwrap_or(0) == 0;
+    SLOT_WORK.store(on, Ordering::Relaxed);
+}
+
+/// Whether maps show their picture on their slot icon, read from the setting once a tick.
+static SLOT_MAPS_SHOWN: AtomicBool = AtomicBool::new(true);
+
+fn read_slot_maps(host: &dyn ClientHost, tick: u64) {
+    let on = host.setting_choice(SLOT_MAPS) != Some(1);
+    if SLOT_MAPS_SHOWN.swap(on, Ordering::Relaxed) != on {
+        // Read the menu again, so its map marks come or go at once.
+        rescan_soon(tick);
+    }
+}
 
 /// The tooltip map's picture side and its frame width, the frame scaled with the picture.
 fn tooltip_map_dims(host: &dyn ClientHost) -> (f32, f32) {
@@ -884,9 +1066,12 @@ fn add_map_to_tooltip(
     event: &mut RenderTooltipGatherComponentsEvent<'_>,
     id: i32,
 ) {
+    if !tooltip_maps_on(host) {
+        return;
+    }
     let ready = with_cache(|cache| {
         cache.hovered = Some(id);
-        cache.ready(id).is_some()
+        cache.ready(id)
     });
     if !ready {
         return;
@@ -947,7 +1132,7 @@ fn draw_framed_map(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
     origin: [f32; 2],
-    cell: usize,
+    id: i32,
 ) {
     let (image, rim) = tooltip_map_dims(host);
     let outer = image + rim * 2.0;
@@ -969,9 +1154,10 @@ fn draw_framed_map(
         draw_torn_frame(draw, fx, fy, outer);
     }
     let (ix, iy) = (fx + rim, fy + rim);
+    let size = MAP_SIZE as f32;
     draw.sprite(
-        MOD_IMAGE_SPRITE,
-        cell_rect(cell),
+        &texture_name(id),
+        [0.0, 0.0, size, size],
         [ix, iy, image, image],
         None,
     );
@@ -1033,16 +1219,20 @@ fn map_id_of(stack: &ItemStack) -> Option<i32> {
 /// Draws map `id`'s picture over a 16 x 16 icon at `at`, then the stack count back on top, once
 /// the picture is here; asks for it otherwise. True when drawn.
 fn draw_slot_map(draw: &mut dyn DrawContext, at: [f32; 2], id: i32, count: u32) -> bool {
-    let cell = with_cache(|cache| {
+    if !SLOT_MAPS_SHOWN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let ready = with_cache(|cache| {
         cache.on_slots.insert(id);
         cache.ready(id)
     });
-    let Some(cell) = cell else {
+    if !ready {
         return false;
-    };
+    }
     let [x, y] = at;
+    let size = MAP_SIZE as f32;
     draw.fill([x, y, 16.0, 16.0], MAP_PAPER);
-    draw.sprite(MOD_IMAGE_SPRITE, cell_rect(cell), [x, y, 16.0, 16.0], None);
+    draw.sprite(&texture_name(id), [0.0, 0.0, size, size], [x, y, 16.0, 16.0], None);
     if count > 1 {
         let text = count.to_string();
         let width = draw.text_width(&text);
@@ -1109,12 +1299,11 @@ fn holder_of(host: &dyn ClientHost, stack: &ItemStack) -> Option<Holder> {
     let Some(View::Contents(contents)) = view_of(host, stack, true) else {
         return None;
     };
-    let read = host as &dyn mod_api::Host;
     let mut room = 0.0f32;
     let mut totals: Vec<(ItemKey, u64)> = Vec::new();
     for (_, inner) in &contents.slots {
         let key = inner.item();
-        let max = read.max_stack_size(key).unwrap_or(64).max(1);
+        let max = max_stack(host, key);
         room += inner.count() as f32 / max as f32;
         match totals.iter_mut().find(|(k, _)| *k == key) {
             Some((_, total)) => *total += u64::from(inner.count()),
@@ -1150,6 +1339,19 @@ fn draw_holder(draw: &mut dyn DrawContext, at: [f32; 2], holder: Holder, marks: 
     }
 }
 
+/// A bundle's fill bar over its icon at `at`, as the game draws it: 1 + 12 px per full share,
+/// red once full.
+fn draw_bundle_bar(draw: &mut dyn DrawContext, at: [f32; 2], fill: f32) {
+    if fill <= 0.0 {
+        return;
+    }
+    let [x, y] = at;
+    let width = (1.0 + 12.0 * fill).min(13.0).round();
+    let color = if fill >= 0.999 { BAR_FULL } else { BAR_FILLING };
+    draw.fill([x + 2.0, y + 13.0, 13.0, 2.0], 0xFF00_0000);
+    draw.fill([x + 2.0, y + 13.0, width, 1.0], color);
+}
+
 /// Draws one slot's mark at `at`; true when something was drawn.
 fn draw_mark(draw: &mut dyn DrawContext, at: [f32; 2], mark: Mark, marks: (bool, bool)) -> bool {
     match mark {
@@ -1172,6 +1374,16 @@ struct ScanState {
     searched: String,
     /// Whether the last tick saw a screen open.
     screen_open: bool,
+    /// The menu's synchronized state id when last read: the server changed a slot when it moves.
+    state_id: Option<i32>,
+    /// Slots still to read in the current pass over the whole menu.
+    pending: usize,
+    /// The stacks read, by slot, so the remembered ender chest needs no second read.
+    stacks: std::collections::BTreeMap<usize, ItemStack>,
+    /// Bumped whenever a read slot holds something else than before.
+    generation: u64,
+    /// Slots whose stack is still to be checked against the search (read from `stacks`).
+    search_todo: std::collections::BTreeSet<usize>,
 }
 
 static SCAN: Mutex<Option<ScanState>> = Mutex::new(None);
@@ -1179,8 +1391,15 @@ static SCAN: Mutex<Option<ScanState>> = Mutex::new(None);
 static RESCAN_AT: AtomicU64 = AtomicU64::new(0);
 /// The tick a screen last drew its foreground.
 static SCREEN_SEEN: AtomicU64 = AtomicU64::new(0);
-/// Slots read per tick on the regular round (20 ticks a second).
-const SLOTS_PER_TICK: usize = 4;
+/// Slots read per tick while a pass over the whole menu is under way: a stack is copied whole
+/// into the mod, so a box full of bundles of maps is thousands of stacks; a pass is spread over
+/// a few ticks instead of landing on one.
+const SLOTS_PER_TICK: usize = 9;
+/// Slots checked against the search per tick.
+const SEARCH_SLOTS_PER_TICK: usize = 3;
+/// With nothing changed (same state id), one slot is read every this many ticks, a safety net
+/// for a change the state id misses (creative mode).
+const IDLE_READ_EVERY: u64 = 10;
 
 fn local_menu(host: &dyn ClientHost) -> Option<mod_api::MenuRef> {
     let player = host.local_player()?;
@@ -1213,21 +1432,36 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
         hits: Default::default(),
         searched: String::new(),
         screen_open,
+        state_id: None,
+        pending: 0,
+        stacks: Default::default(),
+        generation: 0,
+        search_todo: Default::default(),
     });
+    // The server changed a slot: read the menu again (a click is read again on its own).
+    let state_id = menu.state_id(read);
+    if state_id != state.state_id {
+        state.state_id = state_id;
+        whole = true;
+    }
     if state.menu_slots != menu_slots {
         state.menu_slots = menu_slots;
         state.cursor = 0;
         state.found.clear();
+        state.stacks.clear();
         whole = true;
     }
     if screen_open && !state.screen_open {
         whole = true;
     }
-    let query = current_query();
+    // A hidden search field searches nothing, whatever it held before.
+    let search_on = host.setting_choice(SEARCH_BOX).unwrap_or(0) == 0;
+    let query = if search_on { current_query() } else { String::new() };
     if query != state.searched {
+        // A new search checks the stacks already read: no slot is read again for it.
         state.searched = query.clone();
         state.hits.clear();
-        whole = true;
+        state.search_todo = state.stacks.keys().copied().collect();
     }
     let searching = screen_open && !query.is_empty();
     state.screen_open = screen_open;
@@ -1246,7 +1480,33 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
     if len == 0 {
         return;
     }
-    let budget = if whole { len } else { SLOTS_PER_TICK.min(len) };
+    // Nothing turned on needs the slots (no marks, no slot maps, no search, no ender chest to
+    // remember): read none of them.
+    let ender_open = ENDER_MEMORY_ON.load(Ordering::Relaxed)
+        && tick.saturating_sub(ENDER_SEEN.load(Ordering::Relaxed)) <= 2;
+    let slot_maps = SLOT_MAPS_SHOWN.load(Ordering::Relaxed);
+    if !holders && !slot_maps && !searching && !ender_open {
+        state.found.clear();
+        state.hits.clear();
+        state.stacks.clear();
+        state.search_todo.clear();
+        state.pending = 0;
+        // Read again from the start once something needs it.
+        state.state_id = None;
+        return;
+    }
+    if whole {
+        state.pending = len;
+    }
+    let budget = if state.pending > 0 {
+        let take = SLOTS_PER_TICK.min(state.pending);
+        state.pending -= take;
+        take
+    } else if tick % IDLE_READ_EVERY == 0 {
+        1
+    } else {
+        0
+    };
     for _ in 0..budget {
         let slot = range.start + state.cursor % len;
         state.cursor = (state.cursor + 1) % len;
@@ -1254,14 +1514,31 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
             Some(Some(stack)) => Some(stack),
             _ => None,
         };
-        if searching && stack.as_ref().is_some_and(|s| matches_search(host, s, &query)) {
-            state.hits.insert(slot);
-        } else {
+        let changed = match &stack {
+            Some(stack) => state.stacks.get(&slot) != Some(stack),
+            None => state.stacks.contains_key(&slot),
+        };
+        if changed {
+            state.generation += 1;
+            match &stack {
+                Some(stack) => {
+                    state.stacks.insert(slot, stack.clone());
+                }
+                None => {
+                    state.stacks.remove(&slot);
+                }
+            }
+        }
+        if changed || stack.is_none() {
             state.hits.remove(&slot);
+            if stack.is_some() {
+                state.search_todo.insert(slot);
+            }
         }
         match stack {
             Some(stack) => {
-                let mark = match map_id_of(&stack) {
+                let slot_maps = SLOT_MAPS_SHOWN.load(Ordering::Relaxed);
+                let mark = match map_id_of(&stack).filter(|_| slot_maps) {
                     Some(id) => Some(Mark::Map(id, stack.count())),
                     None if holders => holder_of(host, &stack).map(Mark::Holder),
                     None => None,
@@ -1278,6 +1555,27 @@ fn scan_step(host: &dyn ClientHost, tick: u64) {
             None => {
                 state.found.remove(&slot);
             }
+        }
+    }
+    // The search, a few slots a tick: a box of bundles is thousands of names to look at.
+    if searching {
+        let mut done = 0;
+        NAMES_LOOKED.store(0, Ordering::Relaxed);
+        while done < SEARCH_SLOTS_PER_TICK
+            && NAMES_LOOKED.load(Ordering::Relaxed) < NAMES_PER_TICK
+        {
+            let Some(slot) = state.search_todo.pop_first() else {
+                break;
+            };
+            let Some(stack) = state.stacks.get(&slot) else {
+                continue;
+            };
+            if matches_search(host, stack, &query) {
+                state.hits.insert(slot);
+            } else {
+                state.hits.remove(&slot);
+            }
+            done += 1;
         }
     }
 }
@@ -1612,12 +1910,12 @@ fn show_inner(
         draw_contents_at(draw, at, &name, &contents, None);
         return;
     }
-    if let Some(id) = map_id_of(stack) {
-        let cell = with_cache(|cache| {
+    if let Some(id) = map_id_of(stack).filter(|_| tooltip_maps_on(host)) {
+        let ready = with_cache(|cache| {
             cache.hovered = Some(id);
             cache.ready(id)
         });
-        if let Some(cell) = cell {
+        if ready {
             let (side, rim) = tooltip_map_dims(host);
             let outer = side + rim * 2.0;
             let mut lines = vec![format!("Map #{id}")];
@@ -1634,7 +1932,7 @@ fn show_inner(
             let (x, y) = (x + 4.0, y + 4.0);
             tooltip_box(draw, [x, y, w, h]);
             draw.text(&name, [x, y], TEXT_WHITE, true);
-            draw_framed_map(host, draw, [x, y + 12.0], cell);
+            draw_framed_map(host, draw, [x, y + 12.0], id);
             for (i, line) in lines.iter().enumerate() {
                 let ly = y + 12.0 + outer + 4.0 + i as f32 * 10.0;
                 draw.text(line, [x, ly], 0xFFAA_AAAA, true);
@@ -1661,6 +1959,8 @@ const ENDER_COLOR: u32 = 0x1F_4A4A;
 static ENDER_SEEN: AtomicU64 = AtomicU64::new(0);
 /// The last seen contents, by server address or world folder.
 static ENDER: Mutex<Option<HashMap<String, Vec<(usize, ItemStack)>>>> = Mutex::new(None);
+/// The menu read's generation last remembered, plus one (0: none yet).
+static ENDER_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn is_ender_chest(stack: &ItemStack) -> bool {
     Some(&stack.item()) == ENDER_CHEST.get()
@@ -1676,6 +1976,9 @@ fn ender_owner(host: &dyn ClientHost) -> Option<String> {
 }
 
 fn ender_memory(host: &dyn ClientHost) -> Option<Vec<(usize, ItemStack)>> {
+    if !ENDER_MEMORY_ON.load(Ordering::Relaxed) {
+        return None;
+    }
     let owner = ender_owner(host)?;
     ENDER
         .lock()
@@ -1751,35 +2054,41 @@ fn aimed_block_is(host: &dyn ClientHost, path: &str) -> bool {
 
 /// While an ender chest is open, reads its slots every few ticks.
 fn remember_ender(host: &dyn ClientHost, tick: u64) {
-    if tick.saturating_sub(ENDER_SEEN.load(Ordering::Relaxed)) > 2 || tick % 5 != 0 {
+    if !ENDER_MEMORY_ON.load(Ordering::Relaxed)
+        || tick.saturating_sub(ENDER_SEEN.load(Ordering::Relaxed)) > 2
+    {
         return;
     }
+    // From the menu read: copied again only once a pass is done and something changed.
+    let (generation, stacks) = {
+        let guard = SCAN.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        if state.pending > 0 || ENDER_GEN.load(Ordering::Relaxed) == state.generation + 1 {
+            return;
+        }
+        // The chest's own slots come first, the player's 36 after them.
+        let own = state.menu_slots.saturating_sub(36);
+        if own == 0 || own % COLUMNS != 0 || own > 54 {
+            return;
+        }
+        let stacks: Vec<(usize, ItemStack)> = state
+            .stacks
+            .range(0..own)
+            .map(|(slot, stack)| (*slot, stack.clone()))
+            .collect();
+        (state.generation, stacks)
+    };
     let Some(owner) = ender_owner(host) else {
         return;
     };
-    let Some(menu) = local_menu(host) else {
-        return;
-    };
-    let read = host as &dyn mod_api::Host;
-    // The chest's own slots come first, the player's 36 after them.
-    let Some(total) = menu.slot_count(read) else {
-        return;
-    };
-    let own = total.saturating_sub(36);
-    if own == 0 || own % COLUMNS != 0 || own > 54 {
-        return;
-    }
-    let mut slots = Vec::new();
-    for slot in 0..own {
-        if let Some(Some(stack)) = menu.slot(read, slot) {
-            slots.push((slot, stack));
-        }
-    }
+    ENDER_GEN.store(generation + 1, Ordering::Relaxed);
     ENDER
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert(owner, slots);
+        .insert(owner, stacks);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1896,10 +2205,37 @@ impl Hooks for UniversalViewer {
                     "universal_viewer.setting.tooltip_map_size.64",
                     "universal_viewer.setting.tooltip_map_size.96",
                     "universal_viewer.setting.tooltip_map_size.128",
+                    "universal_viewer.setting.tooltip_map_size.off",
                 ],
                 2,
             )
             .tooltip("universal_viewer.setting.tooltip_map_size.tooltip"),
+        );
+        // Map pictures on slot icons (inventory, containers, hotbar).
+        let _ = r.register_setting(
+            mod_api::SettingSpec::choice(
+                SLOT_MAPS,
+                "universal_viewer.setting.slot_maps",
+                [
+                    "universal_viewer.setting.slot_maps.on",
+                    "universal_viewer.setting.slot_maps.off",
+                ],
+                0,
+            )
+            .tooltip("universal_viewer.setting.slot_maps.tooltip"),
+        );
+        // The last opened ender chest, shown on an ender chest item and searched.
+        let _ = r.register_setting(
+            mod_api::SettingSpec::choice(
+                ENDER_MEMORY,
+                "universal_viewer.setting.ender_memory",
+                [
+                    "universal_viewer.setting.ender_memory.on",
+                    "universal_viewer.setting.ender_memory.off",
+                ],
+                0,
+            )
+            .tooltip("universal_viewer.setting.ender_memory.tooltip"),
         );
 
         // The search field over container screens.
@@ -1908,8 +2244,8 @@ impl Hooks for UniversalViewer {
                 SEARCH_BOX,
                 "universal_viewer.setting.search_box",
                 [
-                    "universal_viewer.setting.search_box.shown",
-                    "universal_viewer.setting.search_box.hidden",
+                    "universal_viewer.setting.search_box.on",
+                    "universal_viewer.setting.search_box.off",
                 ],
                 0,
             )
@@ -1958,16 +2294,28 @@ impl Hooks for UniversalViewer {
         r.item_part(map, MapIcon);
     }
 
-    /// Leaving a server or world: answers still awaited from it are dropped.
+    /// Leaving a server or world: answers still awaited from it are dropped, and every map
+    /// picture is freed, so the next server's map with the same id never shows this one's.
     fn client_player_logging_out(
         &self,
-        _: &mut dyn ClientHost,
+        host: &mut dyn ClientHost,
         _: &mut mod_api::ClientPlayerLoggingOutEvent,
     ) {
-        with_cache(Cache::end_connection);
+        with_cache(|cache| {
+            cache.end_connection();
+            cache.forget_maps();
+        });
+        INFO.lock().unwrap_or_else(|p| p.into_inner()).take();
+        flush_textures(host);
     }
 
-    /// Once a tick: ask the server for the maps on screen, and upload the atlas when it changed.
+    /// Server: a clock for the per-player reply budget.
+    fn server_tick(&self, _: &mut dyn mod_api::ServerHost, _: &mut mod_api::ServerTickEvent<'_>) {
+        SERVER_TICK.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Once a tick: read the maps on screen from the game's own copy, ask the server for the
+    /// others, and upload the pictures that changed.
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         let tick = with_cache(|cache| {
             cache.tick += 1;
@@ -1980,11 +2328,17 @@ impl Hooks for UniversalViewer {
         // The open menu's maps: a few slots each tick, all of them after a click.
         scan_step(&*host, tick);
         remember_ender(&*host, tick);
+        ensure_palette(&*host);
+        read_slot_maps(&*host, tick);
+        read_ender_memory(&*host);
+        read_slot_work(&*host);
+        let view: &dyn ClientHost = &*host;
         let asks = with_cache(|cache| {
             cache.expire_answers(tick);
             let hovered = cache.hovered.take();
             let on_slots = std::mem::take(&mut cache.on_slots);
             let mut asks = Vec::new();
+            let mut reads = 0;
             // The hovered map first, refreshed more often, then the slot icons.
             let wanted = hovered
                 .iter()
@@ -1994,18 +2348,22 @@ impl Hooks for UniversalViewer {
                 if let Some(map) = cache.maps.get_mut(&id) {
                     map.seen = tick;
                 }
-                // The game's own copy first: no server help needed.
-                let after = if cache.maps.contains_key(&id) {
-                    cache.vanilla.get(&id).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                if let Some((version, colors)) = vanilla_colors(id, after)
-                    && cache.store(id, &colors)
-                {
-                    cache.vanilla.insert(id, version);
-                }
-                if cache.vanilla.contains_key(&id) && cache.maps.contains_key(&id) {
+                // The game's own copy first: no server help needed. Its revision tells when
+                // the pixels changed, so they are copied only then.
+                if let Some(revision) = view.map_revision(id) {
+                    let known = cache.maps.contains_key(&id)
+                        && cache.revision.get(&id) == Some(&revision);
+                    if !known
+                        && reads < MAP_READS_PER_TICK
+                        && let Some(state) = view.map_data(id)
+                    {
+                        reads += 1;
+                        record_map_info(id, state.scale, state.locked);
+                        if cache.store(id, &state.colors) {
+                            cache.revision.insert(id, revision);
+                        }
+                    }
+                    // The game has it: read on a later tick if not yet, never asked of the server.
                     continue;
                 }
                 if tick % 2 == 1 || asks.len() >= ASKS_PER_TICK || asks.contains(&id) {
@@ -2022,18 +2380,9 @@ impl Hooks for UniversalViewer {
                     asks.push(id);
                 }
             }
-            if cache.generation > cache.uploaded
-                && tick.saturating_sub(cache.last_upload) >= UPLOAD_EVERY
-                && host.mod_image(ATLAS as u32, ATLAS as u32, &cache.atlas)
-            {
-                cache.uploaded = cache.generation;
-                cache.last_upload = tick;
-                for map in cache.maps.values_mut() {
-                    map.shown = true;
-                }
-            }
             asks
         });
+        flush_textures(host);
         if asks.is_empty() {
             return;
         }
@@ -2124,10 +2473,13 @@ impl Hooks for UniversalViewer {
     ) {
         let tick = with_cache(|cache| cache.tick);
         SCREEN_SEEN.store(tick, Ordering::Relaxed);
-        if is_ender_screen(host, event.screen) {
+        // Each check only while its setting is on.
+        if ENDER_MEMORY_ON.load(Ordering::Relaxed) && is_ender_screen(host, event.screen) {
             ENDER_SEEN.store(tick, Ordering::Relaxed);
         }
-        draw_menu_maps(host, &mut *event.draw, event.screen);
+        if SLOT_WORK.load(Ordering::Relaxed) {
+            draw_menu_maps(host, &mut *event.draw, event.screen);
+        }
         let Some(([x, y], tint)) = shulker_screen(host, event.screen) else {
             return;
         };
@@ -2241,7 +2593,7 @@ impl Hooks for UniversalViewer {
 
     /// Maps on the hotbar, drawn over its items.
     fn gui_layer_post(&self, host: &dyn ClientHost, event: &mut GuiLayerPostEvent<'_>) {
-        if event.layer != "minecraft:hotbar" {
+        if event.layer != "minecraft:hotbar" || !SLOT_WORK.load(Ordering::Relaxed) {
             return;
         }
         let Some(scan) = current_scan() else {
@@ -2476,31 +2828,146 @@ const SEARCH_DEPTH: u32 = 3;
 
 /// Whether `stack`'s name, or the name of something inside it (shulker boxes and bundles, and
 /// the remembered ender chest, up to [`SEARCH_DEPTH`] holders deep), holds `query`.
-fn matches_search(host: &dyn ClientHost, stack: &ItemStack, query: &str) -> bool {
-    matches_within(host, stack, query, 0)
+/// Components that change an item's shown name; the rest (a box's or bundle's contents, a
+/// map's id) never do, so the name is asked of the game once per item and these.
+const NAME_COMPONENTS: [&str; 6] = [
+    "minecraft:custom_name",
+    "minecraft:item_name",
+    "minecraft:potion_contents",
+    "minecraft:profile",
+    "minecraft:written_book_content",
+    "minecraft:ominous_bottle_amplifier",
+];
+
+/// Names asked of the game, lower case, by item and name components; item ids read from NBT.
+#[derive(Default)]
+struct NameMemo {
+    names: HashMap<(ItemKey, u64), String>,
+    keys: HashMap<String, Option<ItemKey>>,
 }
 
-fn matches_within(host: &dyn ClientHost, stack: &ItemStack, query: &str, depth: u32) -> bool {
-    if host.hover_name(stack).to_lowercase().contains(query) {
+static NAMES: Mutex<Option<NameMemo>> = Mutex::new(None);
+/// Names looked at, the search's measure of work in a tick.
+static NAMES_LOOKED: AtomicU64 = AtomicU64::new(0);
+/// Once a tick's search looked at this many names, the rest waits for the next tick.
+const NAMES_PER_TICK: u64 = 3000;
+/// Past this many names, the memo starts over (a few hundred KiB at most).
+const NAMES_KEPT: usize = 8192;
+
+/// The shown name of `item` with component patch `root`, lower case: asked of the game for a
+/// bare stack carrying only the name components, once per different name.
+fn name_lower(host: &dyn ClientHost, item: ItemKey, root: Option<&Tag>) -> String {
+    NAMES_LOOKED.fetch_add(1, Ordering::Relaxed);
+    let mut patch = mod_api::Compound::new();
+    if let Some(Tag::Compound(root)) = root {
+        for (key, value) in root.iter() {
+            if NAME_COMPONENTS.contains(&key.to_string_lossy().as_ref()) {
+                patch.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{patch:?}").hash(&mut h);
+        h.finish()
+    };
+    {
+        let guard = NAMES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(name) = guard.as_ref().and_then(|m| m.names.get(&(item, hash))) {
+            return name.clone();
+        }
+    }
+    let name = ItemStack::new(item, 1)
+        .map(|mut bare| {
+            if !patch.is_empty() {
+                let _ = bare.apply_components(&patch);
+            }
+            host.hover_name(&bare).to_lowercase()
+        })
+        .unwrap_or_default();
+    let mut guard = NAMES.lock().unwrap_or_else(|p| p.into_inner());
+    let memo = guard.get_or_insert_with(NameMemo::default);
+    if memo.names.len() >= NAMES_KEPT {
+        memo.names.clear();
+    }
+    memo.names.insert((item, hash), name.clone());
+    name
+}
+
+/// The item an NBT stack (`{id, count, components}`) is, asked of the game once per id.
+fn key_of_id(host: &dyn ClientHost, id: &str) -> Option<ItemKey> {
+    {
+        let guard = NAMES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(key) = guard.as_ref().and_then(|m| m.keys.get(id)) {
+            return *key;
+        }
+    }
+    let key = Identifier::parse(id).ok().and_then(|id| host.item_key(&id));
+    NAMES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(NameMemo::default)
+        .keys
+        .insert(id.to_string(), key);
+    key
+}
+
+fn matches_search(host: &dyn ClientHost, stack: &ItemStack, query: &str) -> bool {
+    let root = components(stack);
+    if name_lower(host, stack.item(), root.as_ref()).contains(query) {
         return true;
     }
-    if depth >= SEARCH_DEPTH {
-        return false;
+    if is_ender_chest(stack) {
+        // The remembered chest's stacks, one level down.
+        return ender_memory(host).is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|(_, inner)| matches_nbt_within(host, inner.item(), components(inner).as_ref(), query, 1))
+        });
     }
-    let item = stack.item();
-    let holder = SHULKERS.get().is_some_and(|set| set.contains(&item))
-        || BUNDLES.get().is_some_and(|set| set.contains(&item))
-        || is_ender_chest(stack);
-    if !holder {
-        return false;
+    root.as_ref()
+        .is_some_and(|root| inner_matches(host, root, query, 1))
+}
+
+/// Whether a stack inside a box or bundle (its item and component patch) or anything inside it,
+/// down to `SEARCH_DEPTH`, matches: read straight from the NBT, no stack built.
+fn matches_nbt_within(
+    host: &dyn ClientHost,
+    item: ItemKey,
+    root: Option<&Tag>,
+    query: &str,
+    depth: u32,
+) -> bool {
+    if name_lower(host, item, root).contains(query) {
+        return true;
     }
-    let Some(View::Contents(contents)) = view_of(host, stack, true) else {
-        return false;
+    depth < SEARCH_DEPTH && root.is_some_and(|root| inner_matches(host, root, query, depth + 1))
+}
+
+/// Whether anything in the container or bundle contents of component patch `root` matches.
+fn inner_matches(host: &dyn ClientHost, root: &Tag, query: &str, depth: u32) -> bool {
+    let nested = |item: &Tag| -> bool {
+        let Some(Tag::String(id)) = item.get("id") else {
+            return false;
+        };
+        let Some(key) = key_of_id(host, &id.to_string_lossy()) else {
+            return false;
+        };
+        matches_nbt_within(host, key, item.get("components"), query, depth)
     };
-    contents
-        .slots
-        .iter()
-        .any(|(_, inner)| matches_within(host, inner, query, depth + 1))
+    if let Some(Tag::List(entries)) = root.get("minecraft:container") {
+        if entries
+            .iter()
+            .any(|entry| entry.get("item").is_some_and(nested))
+        {
+            return true;
+        }
+    }
+    if let Some(Tag::List(entries)) = root.get("minecraft:bundle_contents") {
+        return entries.iter().any(nested);
+    }
+    false
 }
 
 /// Whether the open screen gets a search field: a container screen whose slots the game places
@@ -2654,10 +3121,10 @@ impl ItemPart for MapIcon {
         let Some(View::Map(id)) = view_of(host, event.stack, false) else {
             return;
         };
-        let Some(cell) = with_cache(|cache| cache.ready(id)) else {
+        if !with_cache(|cache| cache.ready(id)) {
             return;
-        };
-        draw_framed_map(host, &mut *event.draw, event.origin, cell);
+        }
+        draw_framed_map(host, &mut *event.draw, event.origin, id);
     }
 }
 
@@ -2717,19 +3184,21 @@ fn on_map_request(request: MapRequest, cx: &mut dyn IPayloadContext) -> Result<(
     Ok(())
 }
 
-/// Requests answered per player in the current second.
-static REPLY_BUDGET: Mutex<Option<HashMap<mod_api::PlayerRef, (std::time::Instant, u32)>>> =
-    Mutex::new(None);
+/// Server ticks so far: the reply budget's clock (a wasm mod has no wall clock).
+static SERVER_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Requests answered per player since the server tick each budget started.
+static REPLY_BUDGET: Mutex<Option<HashMap<mod_api::PlayerRef, (u64, u32)>>> = Mutex::new(None);
 
 /// Whether `player` may have one more map answered this second.
 fn allow_reply(player: mod_api::PlayerRef) -> bool {
-    let now = std::time::Instant::now();
+    let now = SERVER_TICK.load(Ordering::Relaxed);
     let mut guard = REPLY_BUDGET.lock().unwrap_or_else(|p| p.into_inner());
     let budget = guard.get_or_insert_with(HashMap::new);
     // Forget players idle for a while, so the table stays as small as the player list.
-    budget.retain(|_, (since, _)| now.duration_since(*since).as_secs() < 10);
+    budget.retain(|_, (since, _)| now.saturating_sub(*since) < BUDGET_TICKS * 10);
     let (since, used) = budget.entry(player).or_insert((now, 0));
-    if now.duration_since(*since).as_secs_f32() >= 1.0 {
+    if now.saturating_sub(*since) >= BUDGET_TICKS {
         *since = now;
         *used = 0;
     }
@@ -2808,7 +3277,7 @@ fn on_map_data(data: MapData, _: &mut dyn IPayloadContext) -> Result<(), String>
         true
     });
     if asked {
-        vanilla_map_info(id, data.scale.0.clamp(0, 4) as i8, data.locked);
+        record_map_info(id, data.scale.0.clamp(0, 4) as u8, data.locked);
     }
     Ok(())
 }
@@ -2891,5 +3360,53 @@ mod tests {
         cache.end_connection();
         assert!(cache.partial.is_empty());
         assert!(cache.outstanding.is_empty());
+    }
+
+    /// The palette the game would give: every packed id to an opaque grey of its own.
+    fn test_palette() {
+        let _ = PALETTE.set((0..=255u8).map(|p| [p, p, p, 255]).collect());
+    }
+
+    #[test]
+    fn a_stored_map_waits_for_its_upload() {
+        test_palette();
+        let mut cache = Cache::default();
+        assert!(cache.store(7, &vec![5; MAP_SIZE * MAP_SIZE]));
+        assert!(!cache.ready(7));
+        assert_eq!(cache.uploads.get(&7).map(Vec::len), Some(MAP_SIZE * MAP_SIZE * 4));
+        // The same picture again uploads nothing more.
+        cache.uploads.clear();
+        assert!(cache.store(7, &vec![5; MAP_SIZE * MAP_SIZE]));
+        assert!(cache.uploads.is_empty());
+        assert!(!cache.store(8, &[1; 10]));
+    }
+
+    #[test]
+    fn the_least_recently_drawn_map_is_freed() {
+        test_palette();
+        let mut cache = Cache::default();
+        for id in 0..MAX_CACHED as i32 {
+            cache.tick = id as u64 + 10;
+            assert!(cache.store(id, &vec![1; MAP_SIZE * MAP_SIZE]));
+            cache.maps.get_mut(&id).unwrap().live = true;
+        }
+        cache.maps.get_mut(&0).unwrap().seen = 1_000;
+        assert!(cache.store(9_999, &vec![2; MAP_SIZE * MAP_SIZE]));
+        assert_eq!(cache.maps.len(), MAX_CACHED);
+        assert_eq!(cache.frees, vec![1]);
+        assert!(cache.maps.contains_key(&0));
+    }
+
+    #[test]
+    fn leaving_frees_every_picture() {
+        test_palette();
+        let mut cache = Cache::default();
+        assert!(cache.store(1, &vec![1; MAP_SIZE * MAP_SIZE]));
+        assert!(cache.store(2, &vec![1; MAP_SIZE * MAP_SIZE]));
+        cache.maps.get_mut(&2).unwrap().live = true;
+        cache.revision.insert(2, 4);
+        cache.forget_maps();
+        assert!(cache.maps.is_empty() && cache.uploads.is_empty() && cache.revision.is_empty());
+        assert_eq!(cache.frees, vec![2]);
     }
 }

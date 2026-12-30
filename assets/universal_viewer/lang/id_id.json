@@ -7,7 +7,16 @@
   "universal_viewer.setting.tooltip_map_size.64": "64 px",
   "universal_viewer.setting.tooltip_map_size.96": "96 px",
   "universal_viewer.setting.tooltip_map_size.128": "128 px",
-  "universal_viewer.setting.tooltip_map_size.tooltip": "Ukuran gambar map di tooltip map; bingkainya ikut menyesuaikan.",
+  "universal_viewer.setting.tooltip_map_size.off": "Mati",
+  "universal_viewer.setting.tooltip_map_size.tooltip": "Ukuran gambar map di tooltip map; bingkainya ikut menyesuaikan. Mati = tanpa gambar, untuk dipakai bersama mod preview map lain.",
+  "universal_viewer.setting.slot_maps": "Gambar map di slot",
+  "universal_viewer.setting.slot_maps.on": "Nyala",
+  "universal_viewer.setting.slot_maps.off": "Mati",
+  "universal_viewer.setting.slot_maps.tooltip": "Gambar map ditampilkan di atas ikonnya di inventori, kontainer, panel isi, dan hotbar. Mati = map di slot sama sekali tidak diproses; gambar map hanya dibaca saat map di-hover (tooltip). Cocok dipakai bersama mod preview map lain.",
+  "universal_viewer.setting.ender_memory": "Ingatan ender chest",
+  "universal_viewer.setting.ender_memory.on": "Nyala",
+  "universal_viewer.setting.ender_memory.off": "Mati",
+  "universal_viewer.setting.ender_memory.tooltip": "Mengingat isi ender chest terakhir dibuka, untuk ditampilkan saat hover item ender chest dan ikut dicari di search. Mati = isi ender chest yang dibuka tidak dibaca dan tidak disimpan.",
   "universal_viewer.setting.slot_marks": "Tanda slot shulker dan bundle",
   "universal_viewer.setting.slot_marks.both": "Bar isi dan item terbanyak",
   "universal_viewer.setting.slot_marks.bar": "Bar isi saja",
@@ -18,7 +27,7 @@
   "universal_viewer.key.show_list": "Lihat isi (daftar)",
   "universal_viewer.key.lock_preview": "Kunci tampilan isi",
   "universal_viewer.setting.search_box": "Kotak cari",
-  "universal_viewer.setting.search_box.shown": "Tampil",
-  "universal_viewer.setting.search_box.hidden": "Sembunyi",
-  "universal_viewer.setting.search_box.tooltip": "Kotak di atas layar container untuk mencari item berdasarkan nama, termasuk di dalam shulker box, bundle, dan ender chest yang diingat: yang cocok diberi garis, sisanya digelapkan."
+  "universal_viewer.setting.search_box.on": "Nyala",
+  "universal_viewer.setting.search_box.off": "Mati",
+  "universal_viewer.setting.search_box.tooltip": "Kotak di atas layar container untuk mencari item berdasarkan nama, termasuk di dalam shulker box, bundle, dan ender chest yang diingat: yang cocok diberi garis, sisanya digelapkan. Mati = kolom tidak ditampilkan dan tidak ada pencarian."
 }
